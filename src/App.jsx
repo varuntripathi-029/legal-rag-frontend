@@ -8,8 +8,8 @@ import SettingsModal from './components/SettingsModal';
 
 export default function App() {
   const [activeTab, setActiveTab] = useState('landing'); // 'landing' | 'chamber' | 'knowledge'
-  const [apiUrl, setApiUrl] = useState(() => {
-    return localStorage.getItem('legal_rag_api_url') || 'http://localhost:8000';
+  const [apiUrl] = useState(() => {
+    return import.meta.env.VITE_API_BASE_URL || 'https://babemario-legal-clause-be.hf.space';
   });
   
   const [backendStatus, setBackendStatus] = useState({
@@ -23,9 +23,7 @@ export default function App() {
   const [initialChatQuestion, setInitialChatQuestion] = useState(null);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
 
-  // Save URL to localStorage and ping on change
   useEffect(() => {
-    localStorage.setItem('legal_rag_api_url', apiUrl);
     pingBackendStatus();
   }, [apiUrl]);
 

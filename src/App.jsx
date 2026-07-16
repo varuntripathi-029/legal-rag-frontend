@@ -76,7 +76,6 @@ export default function App() {
         activeTab={activeTab}
         setActiveTab={setActiveTab}
         apiUrl={apiUrl}
-        setApiUrl={setApiUrl}
         backendStatus={backendStatus}
         refreshStatus={pingBackendStatus}
         openSettings={() => setIsSettingsOpen(true)}
@@ -124,7 +123,6 @@ export default function App() {
         isOpen={isSettingsOpen}
         onClose={() => setIsSettingsOpen(false)}
         apiUrl={apiUrl}
-        setApiUrl={setApiUrl}
       />
     </div>
   );

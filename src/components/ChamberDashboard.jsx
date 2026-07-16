@@ -32,6 +32,27 @@ export default function ChamberDashboard({
   const fileInputRef = useRef(null);
   const resultsEndRef = useRef(null);
 
+  // Load sample PDF file from public folder
+  const handleLoadSamplePdf = async (autoAnalyze = false) => {
+    setErrorMsg('');
+    try {
+      setUploading(true);
+      const res = await fetch('/poisoned_employment_agreement.pdf');
+      if (!res.ok) throw new Error('Could not fetch sample PDF from server.');
+      const blob = await res.blob();
+      const sampleFile = new File([blob], 'poisoned_employment_agreement.pdf', { type: 'application/pdf' });
+      setFile(sampleFile);
+      setUploading(false);
+      
+      if (autoAnalyze) {
+        startSSEAnalysisWithFile(sampleFile);
+      }
+    } catch (err) {
+      setUploading(false);
+      setErrorMsg(`Failed to load sample PDF: ${err.message}`);
+    }
+  };
+
   // Sample Briefs
   const sampleBriefs = [
     {
@@ -101,13 +122,14 @@ Any dispute arising out of this agreement must be referred to sole arbitration b
     setFile(selectedFile);
   };
 
-  const handleUploadForReview = async () => {
-    if (!file) return;
+  const handleUploadForReview = async (fileToUse = null) => {
+    const targetFile = fileToUse || file;
+    if (!targetFile) return;
     setUploading(true);
     setErrorMsg('');
     
     const formData = new FormData();
-    formData.append('file', file);
+    formData.append('file', targetFile);
 
     try {
       const response = await fetch(`${apiUrl}/api/upload`, {
@@ -131,7 +153,17 @@ Any dispute arising out of this agreement must be referred to sole arbitration b
     }
   };
 
-  const startSSEAnalysis = (mode = 'text', textToAnalyze = '', titleToUse = '') => {
+  const startSSEAnalysisWithFile = (targetFile) => {
+    if (!targetFile) return;
+    setFile(targetFile);
+    startSSEAnalysis('file', '', '', targetFile);
+  };
+
+  const startSSEAnalysis = (mode = 'text', textToAnalyze = '', titleToUse = '', customFile = null) => {
+    const targetFile = customFile || file;
+    const targetText = textToAnalyze || editedText || manualText;
+    const targetTitle = titleToUse || (targetFile ? targetFile.name : manualTitle);
+
     setErrorMsg('');
     setContractSummary('');
     setClauses([]);
@@ -140,20 +172,50 @@ Any dispute arising out of this agreement must be referred to sole arbitration b
     setActiveTab('results');
     setAnalysisProgress({ current: 0, total: 0 });
 
+    // If text analysis, first grab clause previews immediately so user sees them instantly
+    if (mode === 'text' && targetText) {
+      fetch(`${apiUrl}/api/preview/text`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contract_text: targetText,
+          filename: targetTitle,
+          session_id: ''
+        })
+      })
+      .then((res) => res.json())
+      .then((data) => {
+        if (data.clauses && Array.isArray(data.clauses)) {
+          setAnalysisProgress({ current: 0, total: data.total_clauses || data.clauses.length });
+          const initialPreviewList = data.clauses.map((clauseStr, idx) => ({
+            clause_number: idx + 1,
+            clause_title: `Clause ${idx + 1} (Evaluating...)`,
+            clause_text: clauseStr,
+            risk_level: 'EVALUATING',
+            explanation: 'Groq Llama-3.3-70B LPU is computing statutory risk and vector citations for this clause...',
+            recommendation: 'Please wait, high-speed streaming in progress...',
+            relevant_laws: []
+          }));
+          setClauses(initialPreviewList);
+        }
+      })
+      .catch((e) => console.warn('Preview fast-load note:', e));
+    }
+
     const endpoint = mode === 'file' ? `${apiUrl}/api/analyze` : `${apiUrl}/api/analyze/text`;
     
     let fetchOptions;
     if (mode === 'file') {
       const formData = new FormData();
-      formData.append('file', file);
+      formData.append('file', targetFile);
       fetchOptions = { method: 'POST', body: formData };
     } else {
       fetchOptions = {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          contract_text: textToAnalyze || editedText || manualText,
-          filename: titleToUse || (file ? file.name : manualTitle),
+          contract_text: targetText,
+          filename: targetTitle,
           session_id: ''
         })
       };
@@ -184,7 +246,7 @@ Any dispute arising out of this agreement must be referred to sole arbitration b
               if (!jsonStr) continue;
               try {
                 const eventData = JSON.parse(jsonStr);
-                handleSSEEvent(eventData);
+                handleSSEEvent(eventData, targetFile ? targetFile.name : targetTitle);
               } catch (e) {
                 console.warn('Malformed SSE JSON:', jsonStr);
               }
@@ -198,20 +260,36 @@ Any dispute arising out of this agreement must be referred to sole arbitration b
       });
   };
 
-  const handleSSEEvent = (event) => {
+  const handleSSEEvent = (event, docFilename) => {
     if (event.type === 'init') {
       setAnalysisProgress({ current: 0, total: event.total_clauses });
       if (event.session_id) {
         setSessionData({
           sessionId: event.session_id,
-          filename: file ? file.name : manualTitle,
+          filename: docFilename || (file ? file.name : manualTitle),
           totalClauses: event.total_clauses
         });
       }
     } else if (event.type === 'summary') {
       setContractSummary(event.text);
     } else if (event.type === 'clause') {
-      setClauses((prev) => [...prev, event.analysis]);
+      // Ensure clause_text is preserved directly from event.clause or event.analysis
+      const enrichedAnalysis = {
+        ...event.analysis,
+        clause_text: event.clause || event.analysis?.clause_text || event.analysis?.text || 'No raw text provided',
+        clause_number: event.index !== undefined ? event.index + 1 : (event.analysis?.clause_number || 1),
+      };
+
+      setClauses((prev) => {
+        // If we preloaded previews via /api/preview/text, replace the exact slot at event.index
+        if (event.index !== undefined && prev[event.index] && prev[event.index].risk_level === 'EVALUATING') {
+          const updated = [...prev];
+          updated[event.index] = enrichedAnalysis;
+          return updated;
+        }
+        // Otherwise append
+        return [...prev, enrichedAnalysis];
+      });
       setAnalysisProgress((prev) => ({ ...prev, current: prev.current + 1 }));
     } else if (event.type === 'executive_summary') {
       setExecutiveSummary(event.summary);
@@ -229,7 +307,7 @@ Any dispute arising out of this agreement must be referred to sole arbitration b
       acc[level] = (acc[level] || 0) + 1;
       return acc;
     },
-    { HIGH: 0, MEDIUM: 0, LOW: 0, SAFE: 0 }
+    { HIGH: 0, MEDIUM: 0, LOW: 0, SAFE: 0, EVALUATING: 0 }
   );
 
   const filteredClauses = clauses.filter((c) => {
@@ -323,7 +401,7 @@ Any dispute arising out of this agreement must be referred to sole arbitration b
 
       {/* TAB 1: UPLOAD DOCUMENT (Centered) */}
       {activeTab === 'upload' && (
-        <div className="w-full py-6">
+        <div className="w-full py-6 space-y-6">
           <div
             onDragEnter={handleDrag}
             onDragLeave={handleDrag}
@@ -409,6 +487,43 @@ Any dispute arising out of this agreement must be referred to sole arbitration b
                   </button>
                 </>
               )}
+            </div>
+          </div>
+
+          {/* Instant Sample PDF Test Card */}
+          <div className="glass-panel rounded-xl p-5 border-l-3 border-[#111111] flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
+            <div>
+              <div className="flex items-center gap-2 mb-1">
+                <span className="font-mono text-[10px] uppercase px-2 py-0.5 rounded bg-[#111111] text-[#FFFFFF] font-medium">
+                  Instant Test PDF
+                </span>
+                <span className="font-mono text-[11px] text-[#737373]">poisoned_employment_agreement.pdf</span>
+              </div>
+              <h4 className="font-serif text-sm font-bold text-[#1A1A1A]">
+                Want to test immediately without uploading?
+              </h4>
+              <p className="text-xs text-[#737373] mt-0.5 leading-relaxed">
+                Pre-loaded with intentional restrictive covenants, perpetual IP forfeitures, and 50L liquidated damages.
+              </p>
+            </div>
+
+            <div className="flex items-center gap-2 self-stretch sm:self-auto justify-end">
+              <button
+                onClick={() => handleLoadSamplePdf(true)}
+                disabled={uploading}
+                className="px-4 py-2 bg-[#111111] text-[#FFFFFF] rounded-lg text-xs font-medium hover:bg-[#262626] transition-all flex items-center gap-1.5 shadow-xs shrink-0"
+              >
+                <span className="material-symbols-outlined text-sm">bolt</span>
+                Instant Analyze PDF
+              </button>
+              <button
+                onClick={() => handleLoadSamplePdf(false)}
+                disabled={uploading}
+                className="px-3.5 py-2 bg-[#FFFFFF] border border-[#E5E5E5] text-[#1A1A1A] rounded-lg text-xs font-medium hover:bg-[#FAFAFA] transition-all flex items-center gap-1 shrink-0"
+              >
+                <span className="material-symbols-outlined text-sm">attach_file</span>
+                Load to Editor
+              </button>
             </div>
           </div>
         </div>
@@ -660,7 +775,7 @@ Any dispute arising out of this agreement must be referred to sole arbitration b
             </div>
           )}
 
-          {/* Centered Clause Verdict Cards List */}
+          {/* Centered Clause Verdict Cards List with Prominent Previews */}
           <div className="space-y-4">
             {filteredClauses.map((item, idx) => {
               const risk = (item.risk_level || 'SAFE').toUpperCase();
@@ -675,7 +790,12 @@ Any dispute arising out of this agreement must be referred to sole arbitration b
               } else if (risk === 'LOW') {
                 borderClass = 'verdict-card-low';
                 badgeStyle = 'bg-[#FAFAFA] text-[#737373] border-[#E5E5E5]';
+              } else if (risk === 'EVALUATING') {
+                borderClass = 'border-amber-400 bg-amber-50/10';
+                badgeStyle = 'bg-amber-400 text-black border-amber-500 font-semibold animate-pulse';
               }
+
+              const rawClauseSnippet = item.clause_text || item.text || item.clause || 'No clause snippet provided.';
 
               return (
                 <div key={idx} className={`verdict-card rounded-xl p-5 ${borderClass}`}>
@@ -702,21 +822,29 @@ Any dispute arising out of this agreement must be referred to sole arbitration b
                       <span className={`px-2.5 py-0.5 rounded-full text-[11px] font-mono uppercase border ${badgeStyle}`}>
                         Risk: {risk}
                       </span>
-                      <button
-                        onClick={() => onOpenChatWithQuestion(`Regarding Section ${item.clause_number || idx + 1} (${item.clause_title || 'Clause'}): ${item.explanation || item.verdict || ''} How should we renegotiate or draft a safer version of this clause?`)}
-                        className="px-2.5 py-1 rounded-md bg-[#FAFAFA] hover:bg-[#111111] hover:text-[#FFFFFF] text-[#1A1A1A] text-[11px] font-medium transition-all flex items-center gap-1 border border-[#E5E5E5]"
-                      >
-                        <span className="material-symbols-outlined text-xs">gavel</span>
-                        Examine
-                      </button>
+                      {risk !== 'EVALUATING' && (
+                        <button
+                          onClick={() => onOpenChatWithQuestion(`Regarding Section ${item.clause_number || idx + 1} (${item.clause_title || 'Clause'}): "${rawClauseSnippet}". ${item.explanation || ''} How should we renegotiate or draft a safer version of this clause under Indian law?`)}
+                          className="px-2.5 py-1 rounded-md bg-[#FAFAFA] hover:bg-[#111111] hover:text-[#FFFFFF] text-[#1A1A1A] text-[11px] font-medium transition-all flex items-center gap-1 border border-[#E5E5E5]"
+                        >
+                          <span className="material-symbols-outlined text-xs">gavel</span>
+                          Examine
+                        </button>
+                      )}
                     </div>
                   </div>
 
-                  {/* Original Clause Text Snippet */}
-                  <div className="mb-4 p-3 rounded-lg bg-[#FAFAFA] border border-[#E5E5E5]">
-                    <div className="text-[10px] font-mono uppercase tracking-wider text-[#737373] mb-1">Raw Text</div>
-                    <p className="text-xs font-mono text-[#737373] italic leading-relaxed">
-                      "{item.clause_text || item.text || item.clause || ''}"
+                  {/* PROMINENT RAW CLAUSE PREVIEW BOX */}
+                  <div className="mb-4 p-3.5 rounded-lg bg-[#FAFAFA] border border-[#E5E5E5] shadow-2xs">
+                    <div className="flex items-center justify-between mb-1">
+                      <span className="text-[10px] font-mono uppercase tracking-wider text-[#111111] font-bold flex items-center gap-1">
+                        <span className="material-symbols-outlined text-xs">description</span>
+                        Original Clause Preview
+                      </span>
+                      <span className="text-[10px] font-mono text-[#737373]">{rawClauseSnippet.length} chars</span>
+                    </div>
+                    <p className="text-xs font-mono text-[#1A1A1A] italic leading-relaxed whitespace-pre-line bg-white p-2.5 rounded border border-[#E5E5E5]/60">
+                      "{rawClauseSnippet}"
                     </p>
                   </div>
 
@@ -732,38 +860,40 @@ Any dispute arising out of this agreement must be referred to sole arbitration b
                   </div>
 
                   {/* Recommendation & Citations */}
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-3 border-t border-[#E5E5E5]">
-                    {item.recommendation && (
-                      <div className="p-3 rounded-lg bg-[#FAFAFA] border border-[#E5E5E5]">
-                        <div className="text-xs font-semibold text-[#1A1A1A] mb-1 flex items-center gap-1">
-                          <span className="material-symbols-outlined text-xs">lightbulb</span>
-                          Recommendation
+                  {risk !== 'EVALUATING' && (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-3 border-t border-[#E5E5E5]">
+                      {item.recommendation && (
+                        <div className="p-3 rounded-lg bg-[#FAFAFA] border border-[#E5E5E5]">
+                          <div className="text-xs font-semibold text-[#1A1A1A] mb-1 flex items-center gap-1">
+                            <span className="material-symbols-outlined text-xs">lightbulb</span>
+                            Recommendation
+                          </div>
+                          <p className="text-xs text-[#737373] leading-relaxed">
+                            {item.recommendation}
+                          </p>
                         </div>
-                        <p className="text-xs text-[#737373] leading-relaxed">
-                          {item.recommendation}
-                        </p>
-                      </div>
-                    )}
+                      )}
 
-                    {(item.relevant_laws || item.legal_citations) && (
-                      <div className="p-3 rounded-lg bg-[#FAFAFA] border border-[#E5E5E5]">
-                        <div className="text-xs font-semibold text-[#1A1A1A] mb-1 flex items-center gap-1">
-                          <span className="material-symbols-outlined text-xs">menu_book</span>
-                          Statutory Citations
+                      {(item.relevant_laws || item.legal_citations) && (item.relevant_laws || item.legal_citations).length > 0 && (
+                        <div className="p-3 rounded-lg bg-[#FAFAFA] border border-[#E5E5E5]">
+                          <div className="text-xs font-semibold text-[#1A1A1A] mb-1 flex items-center gap-1">
+                            <span className="material-symbols-outlined text-xs">menu_book</span>
+                            Statutory Citations
+                          </div>
+                          <div className="space-y-1">
+                            {(item.relevant_laws || item.legal_citations).map((law, lIdx) => (
+                              <div key={lIdx} className="text-xs text-[#737373] flex items-start gap-1 font-mono">
+                                <span className="text-[#1A1A1A] font-bold">§</span>
+                                <span>
+                                  {typeof law === 'string' ? law : `${law.law_name || 'Indian Law'} • ${law.section || ''}`}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
                         </div>
-                        <div className="space-y-1">
-                          {(item.relevant_laws || item.legal_citations).map((law, lIdx) => (
-                            <div key={lIdx} className="text-xs text-[#737373] flex items-start gap-1 font-mono">
-                              <span className="text-[#1A1A1A] font-bold">§</span>
-                              <span>
-                                {typeof law === 'string' ? law : `${law.law_name || 'Indian Law'} • ${law.section || ''}`}
-                              </span>
-                            </div>
-                          ))}
-                        </div>
-                      </div>
-                    )}
-                  </div>
+                      )}
+                    </div>
+                  )}
                 </div>
               );
             })}
